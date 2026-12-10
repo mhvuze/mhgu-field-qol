@@ -645,6 +645,13 @@ static u32 g_rt_gui, g_rt_line, g_rt_row3; // the layout given runtime rows, its
 static bool g_rt;               // the fourth row is a runtime one
 
 static u32 inst_obj(u32 gui, u32 i) { return *(u32 *)(*(u32 *)(gui + GUI_INST_ARRAY) + 4 * i); }
+// The same for an instance made at runtime as well (those follow the layout's, in their own array)
+#define GUI_EXTRA_ARRAY 0x294
+static u32 inst_any(u32 gui, u32 i) {
+    u32 n = *(u32 *)(gui + GUI_INSTANCES);
+    if (i < n) return inst_obj(gui, i);
+    return i - n < *(u32 *)(gui + GUI_EXTRA_COUNT) ? *(u32 *)(*(u32 *)(gui + GUI_EXTRA_ARRAY) + 4 * (i - n)) : 0;
+}
 
 // A runtime copy of layout instance src (same type, resource and animation) under parent, at y
 static u32 clone_inst(u32 gui, u32 src, u32 parent, float y) {
@@ -1325,6 +1332,11 @@ static void trade_menu_hook(u32 uio) {
 #define MR_ROW_SECOND 31
 #define MR_ITEMBOX 32             // Null_sub_itembox (Free space), under the window
 #define MR_ROW_Y 72.0f
+#define MR_LINE 27                // Anm_line01, the line under the title (window y 42), under Null_main02 (24): a
+#define MR_LINE_PARENT 24         // copy of it at the line's y + 72 separates our row from the third
+#define MR_LINE_Y (42.0f + 72.0f)
+#define MR_LINE_SEQUENCE 1000000  // (the layout's SequenceId for it; a new instance gets 1, a white block)
+#define INST_SET_SEQUENCE 0xA3896C // cGUIInstAnimation: play a sequence (instance, sequence)
 #define MR_ROW_STEP 36.0f
 #define MR_WINDOW_SCL 6.0f        // the window's y scale for two rows, and one row more
 #define MR_ROW_SCL 1.7f
@@ -1345,7 +1357,49 @@ static bool g_mr_sending, g_mr_shown, g_mr_active;
 static u32 g_frame; // (frames since the start, counted in forge_onUpdate)
 static u32 g_mr_frame; // (the frame Meld Result last ran: the window's draw only does ours right after)
 static u32 g_mr_grow, g_mr_row_shown; // (the highlight's row: kept while Sell's question uses the cursor)
-static u32 g_mr_gui, g_mr_row3, g_mr_last = 0xFFFFFFFF;
+static u32 g_mr_gui, g_mr_row3, g_mr_line, g_mr_last = 0xFFFFFFFF;
+
+// Send all claims every melded Talisman itself, as the grid's A does for one (without opening the grid): each ready
+// order's entries in state 2 (the pot's orders: MR_POT_ORDERS from +0x103C, s8 kind (-1: none), u8 +1 0 when done;
+// 7 entries of 0x34 at +0x88: u32 state, the charm as an item at +8) go to the equipment box and become state 3
+#define MR_POT_ORDERS 10
+#define MR_ORDER_FIRST 0x103C
+#define MR_ORDER_SIZE 0x1F4
+#define MR_ORDER_ENTRIES 0x88
+#define MR_ENTRY_SIZE 0x34
+#define MR_ENTRY_ITEM 8
+#define MR_ENTRY_READY 2
+#define MR_ENTRY_CLAIMED 3
+#define ITEM_PIECE 0x18E958       // an order entry -> its charm as an equipment piece (for EQUIP_ADD)
+#define ITEM_CLEAR 0xDAC14        // empty an item (as the grid does with a claimed entry's)
+#define BOX_ROOM 0x142A38         // the equipment box: room for a piece (box, 0) -> non-zero
+typedef u32 (*Item1)(u32 item);
+typedef u32 (*Room)(u32 box, u32 zero);
+
+// -> true when every one was claimed (false: the box filled up first)
+static bool mr_claim_all(u32 *sent) {
+    u32 pot = GLOBAL(GOT_ITEMS), box = GLOBAL(GOT_EQUIP_BOX);
+    *sent = 0;
+    for (u32 o = 0; o < MR_POT_ORDERS; o++) {
+        u32 order = pot + MR_ORDER_FIRST + o * MR_ORDER_SIZE;
+        if (*(s8 *)order < 0 || *(u8 *)(order + 1)) continue;
+        for (u32 e = 0; e < 7; e++) {
+            u32 entry = order + MR_ORDER_ENTRIES + e * MR_ENTRY_SIZE;
+            if (*(u32 *)entry != MR_ENTRY_READY) continue;
+            if (!FN(Room, BOX_ROOM)(box, 0)) return false;
+            u32 piece = FN(Item1, ITEM_PIECE)(entry); // (the entry itself, as the grid passes its copy of it)
+            if (!piece) {
+                forge_log(LOG_WARN, "field-qol: Meld Result: order %u entry %u has no charm", o, e);
+                continue;
+            }
+            if (FN(EquipAdd, EQUIP_ADD)(box, 0, piece) == EQUIP_FULL) return false;
+            *(u32 *)entry = MR_ENTRY_CLAIMED;
+            FN(Method, ITEM_CLEAR)(entry + MR_ENTRY_ITEM);
+            (*sent)++;
+        }
+    }
+    return true;
+}
 
 static u32 mr_next_cell(u32 ui) {
     u8 *g = (u8 *)(ui + GRID_COL);
@@ -1363,6 +1417,9 @@ static void mr_layout(u32 ui, bool ours) {
     if (!gui || *(u32 *)(gui + GUI_INSTANCES) != MR_INSTANCES) return;
     if (ours && (gui != g_mr_gui || !*(u32 *)(gui + GUI_EXTRA_COUNT))) {
         g_mr_row3 = clone_inst(gui, MR_ROW_SECOND, MR_ROW_PARENT, MR_ROW_Y);
+        g_mr_line = clone_inst(gui, MR_LINE, MR_LINE_PARENT, MR_LINE_Y);
+        u32 line = g_mr_line ? inst_any(gui, g_mr_line) : 0;
+        if (line) ((void (*)(u32, u32))(g_main + INST_SET_SEQUENCE))(line, MR_LINE_SEQUENCE);
         g_mr_gui = gui, g_mr_shown = false;
     }
     if (!g_mr_row3 || gui != g_mr_gui) return;
@@ -1373,11 +1430,13 @@ static void mr_layout(u32 ui, bool ours) {
         FN(SetF, INST_SET_SCL_Y)(inst_obj(gui, MR_WINDOW), MR_WINDOW_SCL + MR_ROW_SCL * e);
         FN(SetY, GUI_SET_Y)(gui, MR_ITEMBOX, MR_ITEMBOX_Y + MR_ROW_STEP * e);
         FN(SetInt3, INST_VISIBLE)(uio, g_mr_row3, g_mr_grow * 2 >= MR_GROW); // (once the window holds it)
+        if (g_mr_line) FN(SetInt3, INST_VISIBLE)(uio, g_mr_line, g_mr_grow * 2 >= MR_GROW);
         g_mr_shown = true;
     } else if (g_mr_shown) {
         FN(SetF, INST_SET_SCL_Y)(inst_obj(gui, MR_WINDOW), MR_WINDOW_SCL);
         FN(SetY, GUI_SET_Y)(gui, MR_ITEMBOX, MR_ITEMBOX_Y);
         FN(SetInt3, INST_VISIBLE)(uio, g_mr_row3, 0);
+        if (g_mr_line) FN(SetInt3, INST_VISIBLE)(uio, g_mr_line, 0);
         // (no redraw asked for here: the window may not be drawn again until it's freed, and the game asks for its
         // texts itself whenever it shows the window again)
         g_mr_shown = false;
@@ -1434,11 +1493,24 @@ static u32 claim_hook(u32 ui) {
             cursor[CURSOR_ROWS] = 3, *(u16 *)(cursor + CURSOR_COUNT) = 3;
         }
         before = cursor[CURSOR_ROW];
-        if ((was & PAD_A) && before == 1) { // ours: the game's A on Send opens the grid, then the presses
-            g_mr_sending = true, g_mr_last = 0xFFFFFFFF;
-            g_one_sound_each = true, g_sounds = 0;
-            cursor[CURSOR_ROW] = 0, cursor[CURSOR_ROWS] = 2, *(u16 *)(cursor + CURSOR_COUNT) = 2;
-            forge_log(LOG_INFO, "field-qol: Meld Result: sending every Talisman to the Item Box");
+        if ((was & PAD_A) && before == 1) { // ours: every Talisman claimed here, then the game's Done (leaves)
+            u32 sent;
+            bool all = mr_claim_all(&sent);
+            forge_log(LOG_INFO, "field-qol: Meld Result: %u Talismans sent to the Item Box%s", sent,
+                      all ? ", leaving" : ", the box is full");
+            FN(Sound, UI_SOUND)(0, all || sent ? SOUND_SENT : SOUND_FULL);
+            if (all) {
+                *(u8 *)(ui + ALCHEMY_STATE + 1) = CLAIM_DONE; // (its A finishes the orders and closes Meld Result)
+                cursor[CURSOR_ROW] = 1, cursor[CURSOR_ROWS] = 2, *(u16 *)(cursor + CURSOR_COUNT) = 2;
+                *pressed = *repeat = PAD_A;
+                g_mr_row_shown = 1;
+                u32 r = ORIGINAL(Is, g_claim_hook)(ui);
+                *pressed = was, *repeat = was_rep;
+                g_mr_active = false;
+                mr_layout(ui, false);
+                return r;
+            }
+            *pressed = was & ~PAD_A, *repeat = was_rep & ~PAD_A; // (the box is full: the menu stays)
         } else if ((was & PAD_A) && before == 2) { // Sell: the game's row 1
             cursor[CURSOR_ROW] = 1, cursor[CURSOR_ROWS] = 2, *(u16 *)(cursor + CURSOR_COUNT) = 2;
         }
