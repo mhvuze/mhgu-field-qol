@@ -12,8 +12,8 @@ the spot has left. Carving works the same way: one press takes all of a carcass'
 as usual, and skills and early breaks work the same. It stops:
 
 - before eggs, powderstone and other items you carry in your hands: those still take a press each;
-- when you carve Gypceros while it plays dead, or mine Basarios's back while it's down: you get what you can take
-  before it gets up, a press at a time, as usual;
+- at a monster that's still alive: Gypceros playing dead, or the spots on Basarios, Uragaan, Duramboros, Zinogre and
+  others while they're down. You get what you can take before it gets up, a press at a time, as usual;
 - at spots that never really run out, such as Ahtal-Neset's mining spots: a press gathers one item, as usual.
 
 Hold **R** as you start gathering to gather a single item instead, for spots like Khezu Welps where you can only
