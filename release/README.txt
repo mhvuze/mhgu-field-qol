@@ -5,10 +5,10 @@ Quality-of-life changes for quests:
 
   - One press at a gathering spot gathers everything it has left, and one carve
     takes all of a carcass's carves (eggs and other carried items still take a
-    press each, and Gypceros playing dead still gives one carve). Hold R as you
-    start gathering for a single item. All of a spot's items come in one
-    notification, and with a full pouch you choose what to replace once the
-    spot is done.
+    press each; Gypceros playing dead, Basarios's back and Ahtal-Neset's
+    mining spots still give one item a press). Hold R as you start gathering
+    for a single item. All of a spot's items come in one notification, and
+    with a full pouch you choose what to replace once the spot is done.
   - The Item Pouch's Deliver works anywhere on the map, not only in the base camp.
   - "Send all to the Item Box & Exit" on the quest reward screen (reward box,
     Palicoes' items), Meownster Hunters, Hunters for Hire and the trade cart's

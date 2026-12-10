@@ -30,6 +30,7 @@
 #define POP_CAN_GATHER 0x319244   // cPop: has a gather left and isn't going away
 #define POP_ENEMY 0x319588        // cPop: the monster it belongs to, else 0 (most carcasses don't say)
 #define EM009_SET_ACTION 0xD565F8 // uEm009_00 (Gypceros), vtable +0x204: start an action (gypceros, kind, action)
+#define EM004_SET_ACTION 0xD25B8C // uEm004_00 (Basarios), the same virtual
 #define POP_ITEM 0x319318         // cPop: roll its next item (pop, &item, &quantity) -> 1
 #define IS_CARRIED 0x1943BC       // sItem: is the item carried in the hands (items, item)
 #define MESSAGE 0x65DE34          // add a line to the quest's message log (kind, message, item, quantity, 0)
@@ -107,11 +108,13 @@
 #define POP_ID 0x4C               // (u16) the spot's id
 #define POP_LEFT 0x4E             // (u16) gathers left
 #define LEFT_UNLIMITED 0xFFFF
+#define LEFT_ENDLESS 100          // (a count from here on is as good as unlimited: Ahtal-Neset's spots have 1000)
 // uEnemy, a spot's monster
 #define ENEMY_CARVE_STATE 0x338   // (vtable) how a carve affects it: 0 not at all (a carcass); 1 it is told, 2 refused
-#define EM009_DATA 0xCAC0         // uEm009_00: its own data...
-#define EM009_DEAD_POP 0x4C       // ...(s32) the id of its playing-dead carve spot, -1: none
-#define MAX_PLAYING_DEAD 8        // the Gypceros remembered at once
+#define EM_DATA 0xCAC0            // a monster's own data (uEm009_00, uEm004_00)...
+#define EM009_DEAD_POP 0x4C       // ...Gypceros: (s32) the id of its playing-dead carve spot, -1: none
+#define EM004_BACK_POP 0x20       // ...Basarios: (s32) the id of the carve spot on its back while it is down
+#define MAX_LIVE_SPOTS 8          // the monsters remembered at once
 // the hunter
 #define HUNTER_STATE 0x2500
 #define STATE_CARRYING 0x10       // set while carrying something in the hands
@@ -290,7 +293,7 @@ static u32 g_main; // the game's main module
 // A hook's trampoline to the original function
 #define ORIGINAL(type, hook) ((type)(hook).original)
 
-static ForgeHook g_gather_hook, g_add_hook, g_add_quest_hook, g_message_hook, g_play_dead_hook, g_prompt_hook;
+static ForgeHook g_gather_hook, g_add_hook, g_add_quest_hook, g_message_hook, g_play_dead_hook, g_back_hook, g_prompt_hook;
 static ForgeHook g_deliverable_hook, g_clear_account_hook;
 static ForgeHook g_section_hook, g_rows_hook, g_looks_hook, g_reward_update_hook, g_sound_hook;
 static ForgeHook g_help_hook, g_monnyan_init_hook, g_monnyan_hook, g_gh_hook, g_appraisal_hook, g_appraisal_help_hook, g_trade_hook, g_trade_menu_hook;
@@ -321,9 +324,12 @@ void *memcpy(void *d, const void *s, u32 n) { u8 *p = d; const u8 *q = s; while 
 //     its carve table, which it keeps at its data +0x4C and removes when it gets up. Nothing tells it about carves; it
 //     gets up when the action ends, so in the game there is time for about one carve. Taken at once, every carve of
 //     the spot came out, each time it played dead. The plugin notes the spot when the action starts;
+//   - Basarios (uEm004_00) the same way: on some actions (when it is down) it makes a spot from its carve table,
+//     kept at its data +0x20, and removes it on others. The carves (mined off its back) were taken all at once;
 //   - a spot that belongs to a monster that is told about carves (POP_ENEMY, and its uEnemy virtual 0x338 isn't 0):
 //     the hunter's carve tells the monster, which may end the spot. Only uEm056_00 has one, made while it is alive;
-//   - at a spot with an unlimited count (it would never run out);
+//   - at a spot with an unlimited count (it would never run out), or one so high it might as well be: Ahtal-Neset
+//     makes 11 mining spots on itself when it is set up with 1000 gathers each, limited only by the fight;
 //   - before an item carried in the hands (eggs, powderstone...): that gather isn't used, so the next press gathers
 //     it as usual; likewise when the hunter is already carrying something;
 //   - when the spot runs out or breaks early (sPop's own count and early-break roll).
@@ -461,27 +467,37 @@ static void prompt_next(void) {
 
 static bool carrying(u32 hunter) { return (*(u32 *)(hunter + HUNTER_STATE) & STATE_CARRYING) != 0; }
 
-// The carve spots of Gypceros playing dead, noted each time one starts or ends an action
-static struct { u32 gypceros; s32 pop; } g_playing_dead[MAX_PLAYING_DEAD];
+// The carve spots of living monsters (Gypceros playing dead, Basarios down), noted each time one starts an action
+static struct { u32 monster; s32 pop; } g_live_spots[MAX_LIVE_SPOTS];
+
+static void note_live_spot(u32 monster, u32 offset) {
+    u32 data = *(u32 *)(monster + EM_DATA);
+    s32 pop = data ? *(s32 *)(data + offset) : -1;
+    u32 slot = MAX_LIVE_SPOTS;
+    for (u32 i = 0; i < MAX_LIVE_SPOTS && slot == MAX_LIVE_SPOTS; i++)
+        if (g_live_spots[i].monster == monster) slot = i;
+    for (u32 i = 0; i < MAX_LIVE_SPOTS && slot == MAX_LIVE_SPOTS; i++)
+        if (!g_live_spots[i].monster || g_live_spots[i].pop < 0) slot = i; // (a free entry)
+    if (slot < MAX_LIVE_SPOTS) g_live_spots[slot].monster = monster, g_live_spots[slot].pop = pop;
+}
 
 static u32 play_dead_hook(u32 gypceros, u32 kind, u32 action, u32 a3) {
     u32 r = ORIGINAL(Method4, g_play_dead_hook)(gypceros, kind, action, a3);
-    u32 data = *(u32 *)(gypceros + EM009_DATA);
-    s32 pop = data ? *(s32 *)(data + EM009_DEAD_POP) : -1;
-    u32 slot = MAX_PLAYING_DEAD;
-    for (u32 i = 0; i < MAX_PLAYING_DEAD && slot == MAX_PLAYING_DEAD; i++)
-        if (g_playing_dead[i].gypceros == gypceros) slot = i;
-    for (u32 i = 0; i < MAX_PLAYING_DEAD && slot == MAX_PLAYING_DEAD; i++)
-        if (!g_playing_dead[i].gypceros || g_playing_dead[i].pop < 0) slot = i; // (a free entry)
-    if (slot < MAX_PLAYING_DEAD) g_playing_dead[slot].gypceros = gypceros, g_playing_dead[slot].pop = pop;
+    note_live_spot(gypceros, EM009_DEAD_POP);
     return r;
 }
 
-// A carve spot of a living monster: Gypceros playing dead, or a monster that is told about carves
+static u32 back_hook(u32 basarios, u32 kind, u32 action, u32 a3) {
+    u32 r = ORIGINAL(Method4, g_back_hook)(basarios, kind, action, a3);
+    note_live_spot(basarios, EM004_BACK_POP);
+    return r;
+}
+
+// A carve spot of a living monster: Gypceros playing dead, Basarios down, or a monster that is told about carves
 static bool living_monster(u32 pop) {
     u16 id = *(u16 *)(pop + POP_ID);
-    for (u32 i = 0; i < MAX_PLAYING_DEAD; i++)
-        if (g_playing_dead[i].gypceros && g_playing_dead[i].pop >= 0 && (u16)g_playing_dead[i].pop == id) return true;
+    for (u32 i = 0; i < MAX_LIVE_SPOTS; i++)
+        if (g_live_spots[i].monster && g_live_spots[i].pop >= 0 && (u16)g_live_spots[i].pop == id) return true;
     u32 enemy = FN(Is, POP_ENEMY)(pop);
     if (!enemy) return false;
     Is carve_state = *(Is *)(*(u32 *)enemy + ENEMY_CARVE_STATE);
@@ -498,7 +514,7 @@ static const char *gather_rest(u32 hunter, u32 notify, u32 *extra) {
         u32 pop = find_pop(spop, id);
         if (!pop) return "spot gone";
         if (living_monster(pop)) return "living monster";
-        if (*(u16 *)(pop + POP_LEFT) == LEFT_UNLIMITED) return "unlimited spot";
+        if (*(u16 *)(pop + POP_LEFT) >= LEFT_ENDLESS) return "unlimited spot";
         if (!FN(Is, POP_CAN_GATHER)(pop)) return "used up";
         if (carrying(hunter)) return "carrying";
 
@@ -527,6 +543,17 @@ static u32 gather_hook(u32 hunter, u32 empty_if_none, u32 notify) {
     g_add_result = ADD_NONE;
     hold_messages(on);
     g_spot = on && g_roll_all;
+#ifdef SPOT_DEBUG
+    {
+        u32 spop = GLOBAL(GOT_SPOP);
+        s16 sid = *(s16 *)(hunter + HUNTER_POP_ID);
+        u32 pop = spop && sid >= 0 ? find_pop(spop, (u16)sid) : 0;
+        if (pop)
+            forge_log(LOG_INFO, "field-qol: spot %d kind %u/%u left %u enemy %x (+6c %u) item %u x%u table %x", sid,
+                      *(u32 *)(pop + 0x60), *(u32 *)(pop + 0x64), *(u16 *)(pop + POP_LEFT), FN(Is, POP_ENEMY)(pop),
+                      *(u32 *)(pop + 0x6C), *(u16 *)(pop + 0x52), *(u8 *)(pop + 0x54), *(u32 *)(pop + 0x38));
+    }
+#endif
     u32 r = ORIGINAL(Gather, g_gather_hook)(hunter, empty_if_none, notify);
     // (when the first item became a carried item, or the pouch refused it, the press ends as usual)
     if (on && r == 1 && keep_rolling()) {
@@ -2406,6 +2433,8 @@ EXPORT void forge_onInit(void) {
         forge_log(LOG_WARN, "field-qol: pouch window hook FAILED, a full pouch stops the spot");
     if (!hook(&g_play_dead_hook, EM009_SET_ACTION, play_dead_hook))
         forge_log(LOG_WARN, "field-qol: Gypceros hook FAILED, its playing-dead carves are taken at once");
+    if (!hook(&g_back_hook, EM004_SET_ACTION, back_hook))
+        forge_log(LOG_WARN, "field-qol: Basarios hook FAILED, the carves on its back are taken at once");
     g_gather_hooked = pouch && hook(&g_gather_hook, GATHER, gather_hook);
     forge_log(g_gather_hooked ? LOG_INFO : LOG_WARN, "field-qol: %s",
               g_gather_hooked ? "one press gathers the whole spot" : "gathering hook FAILED, gathering as usual");
