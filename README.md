@@ -78,9 +78,15 @@ still asks as usual.
 
 For Juju Melding this is what the cheat `04000000 00196A9C E3A0A007` / `04000000 00196AA0 E3A09005` does.
 
+**Skip Meal Animation** (off by default). Skips the canteen meal cutscene. Disable the standalone
+**Auto Skip Meal Animation** cheat if you want Field QoL's switch to control skipping.
+
+**Skip Hunters for Hire Animation** (off by default). Automatically skips the departure cutscene
+after you send off Hunters for Hire.
+
 ## Settings
 
-Every feature can be turned on and off. They're all on by default, except Auto-sort and the Melding jackpot.
+Every feature can be turned on and off. Auto-sort, Melding jackpot, and both animation skips default to off.
 With [Purple-lib](https://gamebanana.com/mods/740376) (r19 or later, optional) open the start menu, then
 **Options > Mod Options > Field QoL**. Without it, press **Insert** in game for Forge's menu and open **Field QoL**. The switches are saved when you change them, in `save_0/fieldqol.ini` next
 to your save, so they stay as you set them the next time you start the game. You can edit that file while the game is

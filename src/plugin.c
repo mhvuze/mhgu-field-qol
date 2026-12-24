@@ -7,6 +7,7 @@
 //   - Rewards:    "Send all to the Item Box & Exit" on the reward screens, the appraisal and the trade cart, its menu row
 //                 made at runtime (no layout files).
 //   - Auto-sort:  (off by default) the Item Pouch sorted whenever items are added.
+//   - Animations: skip the meal and Hunters for Hire send-off cutscenes (off by default).
 //
 // The plugin runs in the recomp's interpreter as AArch32 code and calls the game's own functions. Addresses are
 // offsets into the game's main module (MHGU 1.4.0); at runtime they are added to forge_mem_getMainTextAddr(). Each
@@ -306,10 +307,142 @@ static bool g_gather_hooked, g_deliver_hooked, g_rewards_hooked;
 static bool g_gather_all = true, g_merge = true, g_one_box = true, g_roll_all = true, g_hold_single = true;
 static bool g_deliver_anywhere = true, g_send_all = true, g_auto_sort = false, g_meld_leftovers = true;
 static bool g_meld_jackpot = false;
+static bool g_skip_meal, g_skip_hire;
 
 // The compiler may emit memset/memcpy calls; there is no C library to provide them
 void *memset(void *d, int c, u32 n) { u8 *p = d; while (n--) *p++ = (u8)c; return d; }
 void *memcpy(void *d, const void *s, u32 n) { u8 *p = d; const u8 *q = s; while (n--) *p++ = *q++; return d; }
+
+// ================================================================== Animation skips
+
+// The supplied cheat changes states 15, 17 and 19 of the regular meal menu and
+// substates 1, 4 and 5 of the other meal flow. Hook their update functions so
+// the same transitions work with recompiled code and the setting can change live.
+#define MEAL_UPDATE 0x7313FC
+#define MEAL_CAN_UPDATE 0x7317FC
+#define MEAL_SCENE_UPDATE 0x7356C4
+#define MEAL_STATE 4
+#define MEAL_SUBSTATE 5
+#define FADE_IN 0x3F8534
+#define FADE_OUT 0x3F856C
+#define FADE_BUSY 0x3F85FC
+#define SCENE_SAVE_STATE 0x14E5A8
+#define SCENE_START 0x14D93C
+#define SCENE_FINISHED 0x14DFDC
+#define MEAL_GET_PLAYER 0x276278
+#define MEAL_PLAYER_STATUS 0x950BCC
+#define MEAL_APPLY 0x1A5D5C
+#define MEAL_SCENE_NOTIFY 0x65E794
+#define MEAL_SCREEN_STATE 0x4E666C
+#define MEAL_SCREEN_BUSY 0x508924
+#define GOT_FADE 0x1838BB4
+#define GOT_MEAL_SCREEN 0x1838BE0
+#define GOT_MEAL_BUSY 0x1838FC0
+#define GOT_MEAL_PLAYER 0x1838D80
+#define GOT_MEAL_DATA 0x18391C4
+#define GOT_SCENE 0x1838D60
+
+typedef void (*Fade)(u32 self, u32 mode, u32 enabled, u32 zero, float frames);
+typedef void (*ApplyMeal)(u32 self, s32 first, s32 second, u32 meal);
+typedef void (*SceneNotify)(u32 event, u32 param);
+
+static ForgeHook g_meal_hook, g_meal_scene_hook, g_hire_send_off_hook;
+static bool g_meal_hooked, g_hire_hooked;
+
+static u32 meal_player_status(void) {
+    u32 player = FN(Is, MEAL_GET_PLAYER)(GLOBAL(GOT_MEAL_PLAYER));
+    return FN(Is, MEAL_PLAYER_STATUS)(player + 0x4B0);
+}
+
+static void meal_hook(u32 ui) {
+    u8 *state = (u8 *)(ui + MEAL_STATE);
+    if (!g_meal_hooked || !g_skip_meal || (*state != 15 && *state != 17 && *state != 19)) {
+        ORIGINAL(Method, g_meal_hook)(ui);
+        return;
+    }
+    // The usual preflight only resets states outside the range 12 through 29.
+    if (FN(Is, MEAL_CAN_UPDATE)(ui) != 1) return;
+
+    switch (*state) {
+    case 15:
+        if (meal_player_status()) {
+            *state = 18;
+        } else {
+            FN(Fade, FADE_OUT)(GLOBAL(GOT_FADE), 0, 1, 0, 20.0f);
+            *state = 17;
+        }
+        break;
+    case 17:
+        if (FN(Is, FADE_BUSY)(GLOBAL(GOT_FADE))) return;
+        if (!FN(Is2, MEAL_SCREEN_BUSY)(GLOBAL(GOT_MEAL_BUSY), 2) &&
+            FN(Is2, MEAL_SCREEN_STATE)(GLOBAL(GOT_MEAL_SCREEN), 10) != 1) return;
+        *state = 18;
+        break;
+    case 19: {
+        meal_player_status();
+        FN(Fade, FADE_IN)(GLOBAL(GOT_FADE), 1, 1, 0, 20.0f);
+        const s8 *first = *(const s8 **)(ui + 0x128);
+        const s8 *second = *(const s8 **)(ui + 0x12C);
+        FN(ApplyMeal, MEAL_APPLY)(GLOBAL(GOT_MEAL_DATA), first[*(u8 *)(ui + 0x13C)],
+                               second[*(u8 *)(ui + 0x13D)], *(u8 *)(ui + 0x85));
+        u32 vtable = *(u32 *)ui;
+        (*(Method *)(vtable + 0x40))(ui);
+        break;
+    }
+    }
+}
+
+static void meal_scene_hook(u32 ui) {
+    u8 *substate = (u8 *)(ui + MEAL_SUBSTATE);
+    if (!g_meal_hooked || !g_skip_meal) {
+        ORIGINAL(Method, g_meal_scene_hook)(ui);
+        return;
+    }
+
+    switch (*substate) {
+    case 1:
+        if (FN(Is2, MEAL_SCREEN_STATE)(GLOBAL(GOT_MEAL_SCREEN), 10) &&
+            !FN(Is, FADE_BUSY)(GLOBAL(GOT_FADE))) {
+            // Return to the regular meal menu without starting the scene.
+            *(u16 *)(ui + MEAL_STATE) = 16;
+        }
+        return;
+    case 4:
+        FN(Method, SCENE_SAVE_STATE)(GLOBAL(GOT_SCENE));
+        FN(Method, SCENE_START)(GLOBAL(GOT_SCENE));
+        *substate = 5;
+        FN(SceneNotify, MEAL_SCENE_NOTIFY)(139, 0);
+        return;
+    case 5: {
+        bool finished = FN(Is, SCENE_FINISHED)(GLOBAL(GOT_SCENE)) == 1;
+        FN(Fade, FADE_OUT)(GLOBAL(GOT_FADE), 0, 1, 0, 20.0f);
+        FN(Is2, MEAL_SCREEN_STATE)(GLOBAL(GOT_MEAL_SCREEN), 6);
+        *substate = finished ? 6 : 7;
+        return;
+    }
+    default:
+        ORIGINAL(Method, g_meal_scene_hook)(ui);
+    }
+}
+
+#define HIRE_SEND_OFF_UPDATE 0x79560C
+#define HIRE_SEND_OFF_STATE 0x98
+#define HIRE_SEND_OFF_PREPARE 8
+#define HIRE_SEND_OFF_START 9
+#define HIRE_SEND_OFF_CLEANUP 11
+
+static void hire_send_off_hook(u32 ui) {
+    u32 *state = (u32 *)(ui + HIRE_SEND_OFF_STATE);
+    bool preparing = g_skip_hire && *state == HIRE_SEND_OFF_PREPARE;
+    ORIGINAL(Method, g_hire_send_off_hook)(ui);
+    if (!preparing || *state != HIRE_SEND_OFF_START) return;
+
+    // The screen is still black here. Keep the saved scene state for cleanup,
+    // then bypass both playback states. Cleanup restores the village and fades in.
+    FN(Method, SCENE_SAVE_STATE)(GLOBAL(GOT_SCENE));
+    *state = HIRE_SEND_OFF_CLEANUP;
+    FN(Sound, UI_SOUND)(0, 30); // the game's send-off skip sound
+}
 
 // ================================================================== Gathering
 //
@@ -2249,6 +2382,8 @@ static const Setting SETTINGS[] = {
      &g_meld_leftovers, true},
     {"meld_jackpot", "Melding jackpot", "Every melding gives 7 charms, the most\r\nan order holds.",
      &g_meld_jackpot, false},
+    {"skip_meal_animation", "Skip Meal Animation", "Skips the canteen meal cutscene.", &g_skip_meal, false},
+    {"skip_hire_animation", "Skip Hunters for Hire Animation", "Skips the cutscene after you send\r\noff Hunters for Hire.", &g_skip_hire, false},
 };
 #define SETTING_COUNT ((u32)(sizeof SETTINGS / sizeof *SETTINGS))
 
@@ -2455,6 +2590,31 @@ EXPORT void forge_onInit(void) {
     g_main = forge_mem_getMainTextAddr();
     g_loaded = load();  // (the switches, before any hook reads them)
 
+    // Check both entry points and the seven instructions the standalone cheat replaces.
+    if (*(u32 *)(g_main + MEAL_UPDATE) == 0xE92D4010 &&
+        *(u32 *)(g_main + MEAL_UPDATE + 4) == 0xE1A04000 &&
+        *(u32 *)(g_main + MEAL_SCENE_UPDATE) == 0xE92D48F0 &&
+        *(u32 *)(g_main + MEAL_SCENE_UPDATE + 4) == 0xE1A04000 &&
+        *(u32 *)(g_main + 0x731590) == 0x0A000048 &&
+        *(u32 *)(g_main + 0x7316AC) == 0xEBF31BA0 &&
+        *(u32 *)(g_main + 0x7316E0) == 0xE3500001 &&
+        *(u32 *)(g_main + 0x7316E4) == 0x18BD8010 &&
+        *(u32 *)(g_main + 0x735774) == 0xE59F0488 &&
+        *(u32 *)(g_main + 0x735980) == 0xEBF30AEB &&
+        *(u32 *)(g_main + 0x735B28) == 0x0AFFFFF7) {
+        g_meal_hooked = hook(&g_meal_hook, MEAL_UPDATE, meal_hook) &&
+                        hook(&g_meal_scene_hook, MEAL_SCENE_UPDATE, meal_scene_hook);
+    }
+    if (!g_meal_hooked) forge_log(LOG_WARN, "field-qol: Skip Meal Animation unavailable");
+    if (*(u32 *)(g_main + HIRE_SEND_OFF_UPDATE) == 0xE92D4FF0 &&
+        *(u32 *)(g_main + HIRE_SEND_OFF_UPDATE + 4) == 0xE28DB01C &&
+        *(u32 *)(g_main + 0x795CDC) == 0xE3A00009 && // preparation queues playback
+        *(u32 *)(g_main + 0x795CE0) == 0xEA000053 &&
+        *(u32 *)(g_main + 0x795844) == 0xE3A0000B && // manual skip queues cleanup
+        *(u32 *)(g_main + 0x79584C) == 0xE58A0098)
+        g_hire_hooked = hook(&g_hire_send_off_hook, HIRE_SEND_OFF_UPDATE, hire_send_off_hook);
+    if (!g_hire_hooked) forge_log(LOG_WARN, "field-qol: Hunters for Hire send-off skip unavailable");
+
     // Gathering: the pouch results first, as the gather relies on them; without the message hook, a line per item
     bool pouch = hook(&g_add_hook, PLAYER_ADD, add_hook) & hook(&g_add_quest_hook, PLAYER_ADD_QUEST, add_quest_hook);
     if (!hook(&g_message_hook, MESSAGE, message_hook))
@@ -2583,6 +2743,12 @@ EXPORT void forge_onImGuiRender(void) {
     igCheckbox("Talisman management: Y on the melding list chooses leftover Talismans; in View Talismans, hold R, then press ZL to sell them",
                &g_meld_leftovers);
     igCheckbox("Melding jackpot: every melding gives 7 charms (off by default)", &g_meld_jackpot);
+
+    igTextUnformatted("Animations", NULL);
+    if (!g_meal_hooked) igTextUnformatted("Meal animation skip unavailable (see log.txt).", NULL);
+    if (!g_hire_hooked) igTextUnformatted("Hunters for Hire send-off skip unavailable (see log.txt).", NULL);
+    igCheckbox("Skip Meal Animation", &g_skip_meal);
+    igCheckbox("Skip Hunters for Hire Animation", &g_skip_hire);
 
     igTextUnformatted("Saved to fieldqol.ini next to your save. With Purple-lib: Options > Mod Options.", NULL);
     igTreePop();

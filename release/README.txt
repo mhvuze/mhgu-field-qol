@@ -26,6 +26,9 @@ Quality-of-life changes for quests:
   - Melding jackpot: every melding gives 7 charms, the most an order holds
     (off by default): 7 of its charm for Mystery, Luminous, Ancient and Fabled
     Melding, 7 random ones for Halcyon, 5 Enduring and 2 Timeworn for Juju.
+  - Skip Meal Animation: skips the canteen meal cutscene. Disable the standalone
+    "Auto Skip Meal Animation" cheat to let Field QoL control skipping.
+  - Skip Hunters for Hire Animation: skips the departure cutscene.
 
 Only tested on MHGU Recomp, with the English game text.
 
@@ -43,8 +46,8 @@ and the old "tools" folder.
 
 Settings
 --------
-Every feature can be turned off. They're all on by default, except Auto-sort and
-the Melding jackpot.
+Every feature can be turned on and off. Auto-sort, Melding jackpot, and both
+animation skips default to off.
 With Purple-lib (r19 or later, optional: https://gamebanana.com/mods/740376):
 open the start menu, then Options > Mod Options > Field QoL.
 Without it: press Insert in game to open Forge's menu, then open "Field QoL".
